@@ -1,0 +1,54 @@
+diff --git a/compiler/rustc_codegen_llvm/src/intrinsic.rs b/compiler/rustc_codegen_llvm/src/intrinsic.rs
+index 454347a5e..66ee2f9ab 100644
+--- a/compiler/rustc_codegen_llvm/src/intrinsic.rs
++++ b/compiler/rustc_codegen_llvm/src/intrinsic.rs
+@@ -57,7 +57,7 @@ fn call_simple_intrinsic<'ll, 'tcx>(
+     // minimum/maximum were broken for f64/f128 before
+     // <https://github.com/llvm/llvm-project/commit/56385af687c3a7a1f67716fb3f819336789a8cab>.
+     // We use the fallback body there.
+-    let fixed_minmax = llvm_version >= (23, 0, 0);
++    let fixed_minmax = llvm_version >= (23, 0, 0) && false;
+ 
+     let (base_name, type_params): (&'static str, &[&'ll Type]) = match name {
+         sym::sqrtf16 => ("llvm.sqrt", &[bx.type_f16()]),
+diff --git a/compiler/rustc_llvm/llvm-wrapper/LLVMWrapper.h b/compiler/rustc_llvm/llvm-wrapper/LLVMWrapper.h
+index ba8d00648..8e15e4058 100644
+--- a/compiler/rustc_llvm/llvm-wrapper/LLVMWrapper.h
++++ b/compiler/rustc_llvm/llvm-wrapper/LLVMWrapper.h
+@@ -8,9 +8,7 @@
+ #include <cstddef>                    // size_t etc
+ #include <cstdint>                    // uint64_t etc
+ 
+-#define LLVM_VERSION_GE(major, minor)                                          \
+-  (LLVM_VERSION_MAJOR > (major) ||                                             \
+-   LLVM_VERSION_MAJOR == (major) && LLVM_VERSION_MINOR >= (minor))
++#define LLVM_VERSION_GE(major, minor) (22 >= (major))
+ 
+ #define LLVM_VERSION_LT(major, minor) (!LLVM_VERSION_GE((major), (minor)))
+ 
+diff --git a/compiler/rustc_llvm/llvm-wrapper/RustWrapper.cpp b/compiler/rustc_llvm/llvm-wrapper/RustWrapper.cpp
+index bc8fa60b6..9280f626c 100644
+--- a/compiler/rustc_llvm/llvm-wrapper/RustWrapper.cpp
++++ b/compiler/rustc_llvm/llvm-wrapper/RustWrapper.cpp
+@@ -451,7 +451,7 @@ LLVMRustCreateAttrNoValue(LLVMContextRef C, LLVMRustAttributeKind RustAttr) {
+         *unwrap(C), CaptureInfo(CaptureComponents::Address |
+                                 CaptureComponents::ReadProvenance)));
+   }
+-#if LLVM_VERSION_GE(23, 0)
++#if LLVM_VERSION_GE(23, 0) || true
+   if (RustAttr == LLVMRustAttributeKind::DeadOnReturn) {
+     return wrap(Attribute::getWithDeadOnReturnInfo(*unwrap(C),
+                                                    llvm::DeadOnReturnInfo()));
+diff --git a/compiler/rustc_target/src/spec/targets/armv7_linux_androideabi.rs b/compiler/rustc_target/src/spec/targets/armv7_linux_androideabi.rs
+index 109de4dfe..581540aa4 100644
+--- a/compiler/rustc_target/src/spec/targets/armv7_linux_androideabi.rs
++++ b/compiler/rustc_target/src/spec/targets/armv7_linux_androideabi.rs
+@@ -15,7 +15,7 @@ pub(crate) fn target() -> Target {
+     let mut base = base::android::opts();
+     base.add_pre_link_args(LinkerFlavor::Gnu(Cc::Yes, Lld::No), &["-march=armv7-a"]);
+     Target {
+-        llvm_target: "arm-none-linux-android".into(),
++        llvm_target: "armv7-none-linux-android".into(),
+         metadata: TargetMetadata {
+             description: Some("Armv7-A Android".into()),
+             tier: Some(2),

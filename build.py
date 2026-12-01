@@ -4,7 +4,6 @@
 
 import argparse
 import ast
-import base64
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -23,16 +22,16 @@ import time
 import tomllib
 import types
 from typing import Any
-import urllib.error
-import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 
 RUST_VERSION = '1.100.0'
 ZLIB_VERSION = '2.3.3'
-NDK_VERSION = 'r30'
-OUTPUT_VERSION = 'r30.2'
+NDK_VERSION = 'r31-beta1'
+OUTPUT_VERSION = 'r31.0'
 
 AOSP_URL = 'https://android.googlesource.com'
+NDK_URL = 'https://dl.google.com/android/repository'
 
 ROOT = Path(__file__).resolve().parent
 SRC_DIR = ROOT / 'src'
@@ -44,7 +43,7 @@ ONDK_DIR = OUT_DIR / f'ondk-{OUTPUT_VERSION}'
 
 
 # -----------------------------------------------------------------------------
-# Filesystem, Process & Gitiles Primitives
+# Filesystem, Process & Git Primitives
 # -----------------------------------------------------------------------------
 
 def run(cmd: list[str | Path], *, cwd: Path = ROOT, env: dict[str, str] | None = None):
@@ -275,34 +274,6 @@ def dump_toml(data: dict[str, Any], prefix: str = '') -> str:
     return '\n\n'.join(blocks) + '\n'
 
 
-def gitiles_fetch(url: str, retries: int = 5) -> bytes:
-    for attempt in range(retries):
-        try:
-            with urllib.request.urlopen(url, timeout=30) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as e:
-            retry_after = e.headers.get('Retry-After') if e.headers else None
-            e.close()
-            if e.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
-                raise
-            delay = int(retry_after) if retry_after and retry_after.isdigit() else 2 ** attempt
-        except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt == retries - 1:
-                raise
-            delay = 2 ** attempt
-        time.sleep(delay)
-    raise AssertionError('unreachable')
-
-
-def gitiles_text(path: str) -> str:
-    return base64.b64decode(gitiles_fetch(f'{AOSP_URL}/{path}?format=TEXT')).decode('utf-8')
-
-
-def gitiles_json(path: str) -> dict:
-    data = gitiles_fetch(f'{AOSP_URL}/{path}?format=JSON').decode('utf-8')
-    return json.loads(data.split('\n', 1)[1])  # Strip Gitiles ")]}'\n" prefix
-
-
 def extract_var(py_src: str, name: str) -> str:
     for node in ast.parse(py_src).body:
         if isinstance(node, ast.Assign):
@@ -366,6 +337,9 @@ class Host:
     def __init__(self, arch: str):
         self.arch = arch
 
+    def ndk_zip_name(self) -> str:
+        return f'android-ndk-{NDK_VERSION}-{self.os_name}.zip'
+
     def setup_env(self):
         pass
 
@@ -404,31 +378,42 @@ class Host:
 
     # -- Clone Stage ----------------------------------------------------------
 
-    def extra_ndk_repos(self) -> list[str]:
+    def extra_ndk_repos(self) -> list[tuple[str, str]]:
         return []
+
+    def download_ndk(self) -> Path:
+        ndk_zip = SRC_DIR / self.ndk_zip_name()
+        if not ndk_zip.exists():
+            SRC_DIR.mkdir(parents=True, exist_ok=True)
+            url = f'{NDK_URL}/{ndk_zip.name}'
+            print(f'Downloading {url}...', flush=True)
+            part = ndk_zip.with_suffix('.zip.part')
+            rm_rf(part)
+            run(['curl', '-fSL', '--retry', '3', '-o', part.name, url], cwd=SRC_DIR)
+            part.rename(ndk_zip)
+        return ndk_zip
 
     def clone_ndk(self):
         ndk_dirs = ('llvm-project', 'llvm_android', 'toolchain-utils', 'zstd', 'zlib', 'make', 'ndk')
         rm_rf(*(SRC_DIR / name for name in ndk_dirs))
 
-        ndk_tag = f'ndk-{NDK_VERSION}'
-        clang_ver = extract_var(gitiles_text(f'platform/ndk/+/refs/tags/{ndk_tag}/ndk/toolchains.py'), 'CLANG_VERSION')
-
-        prebuilt_path = f'platform/prebuilts/clang/host/linux-x86/+/refs/tags/{ndk_tag}/{clang_ver}'
-        manifest_name = next(
-            e['name'] for e in gitiles_json(f'{prebuilt_path}/')['entries']
-            if e['name'].startswith('manifest_') and e['name'].endswith('.xml')
-        )
-        manifest_xml = gitiles_text(f'{prebuilt_path}/{manifest_name}')
+        ndk_zip = self.download_ndk()
+        with zipfile.ZipFile(ndk_zip) as zf:
+            prefix = f'/toolchains/llvm/prebuilt/{self.ndk_dirname}/aosp_manifest_'
+            manifest_name = next(
+                n for n in zf.namelist()
+                if prefix in n and n.endswith('.xml')
+            )
+            manifest_xml = zf.read(manifest_name)
         revs = {p.attrib['name']: p.attrib['revision'] for p in ET.fromstring(manifest_xml).findall('project')}
 
-        top_ndk_repos = ['toolchain/make', *self.extra_ndk_repos()]
+        top_ndk_repos = [('toolchain/make', 'mirror-goog-main-tools'), *self.extra_ndk_repos()]
         parallel(
             lambda: clone_bundle('toolchain/llvm_android', revs['toolchain/llvm_android']),
             lambda: clone_bundle('platform/external/toolchain-utils', revs['platform/external/toolchain-utils']),
             lambda: clone_bundle('platform/external/zstd', revs['platform/external/zstd']),
             lambda: git_clone_branch('https://github.com/zlib-ng/zlib-ng', ZLIB_VERSION, 'zlib'),
-            *(lambda r=repo: clone_bundle(r, ndk_tag) for repo in top_ndk_repos),
+            *(lambda r=repo, b=branch: git_clone_branch(f'{AOSP_URL}/{r}', b) for repo, branch in top_ndk_repos),
         )
 
         sys.path.insert(0, str(SRC_DIR / 'llvm_android/src'))
@@ -452,8 +437,6 @@ class Host:
         if rc:
             sys.exit(rc)
 
-        apply_patch(SRC_DIR / 'llvm-project', PATCHES_DIR / 'llvm_global_asm_subtarget.patch')
-
     def clone_rust(self):
         rust_dir = SRC_DIR / 'rust'
         git_clone_branch('https://github.com/rust-lang/rust', RUST_VERSION)
@@ -461,7 +444,7 @@ class Host:
             git('config', 'set', '-f', '.gitmodules', f'submodule.{sub}.update', 'none', cwd=rust_dir)
         git('submodule', 'update', '--init', '--depth=1', cwd=rust_dir)
 
-        for patch_name in ('support_ndk_llvm_r30.patch', 'support_static_libcxx.patch', 'support_external_lld.patch'):
+        for patch_name in ('support_ndk_llvm_r31.patch', 'support_static_libcxx.patch', 'support_external_lld.patch'):
             apply_patch(rust_dir, PATCHES_DIR / patch_name)
 
         symlink_rel(SRC_DIR / 'llvm-project', rust_dir / 'src/llvm-project', is_dir=True)
@@ -589,16 +572,8 @@ class Host:
     # -- NDK Packaging & Verification Stage -----------------------------------
 
     def prepare_ndk(self) -> dict[Path, str]:
-        ndk_zip = ROOT / f'android-ndk-{NDK_VERSION}-{self.os_name}.zip'
+        ndk_zip = self.download_ndk()
         extract_tmp = BUILD_DIR / 'ndk-tmp'
-
-        if not ndk_zip.exists():
-            url = f'https://dl.google.com/android/repository/{ndk_zip.name}'
-            print(f'Downloading {url}...', flush=True)
-            part = ndk_zip.with_suffix('.zip.part')
-            rm_rf(part)
-            run(['curl', '-fSL', '--retry', '3', '-o', part.name, url], cwd=ROOT)
-            part.rename(ndk_zip)
 
         rm_rf(extract_tmp, ONDK_DIR)
         extract_tmp.mkdir(parents=True, exist_ok=True)
@@ -616,17 +591,17 @@ class Host:
 
         rm_glob(llvm_dir,
                 'python3', 'musl',
-                'bin/lldb*', 'bin/liblldb*', 'bin/libxml2*', 'bin/libwinpthread*', 'bin/yasm*',
+                'bin/lldb*', 'bin/liblldb*', 'bin/libxml2*', 'bin/libwinpthread*',
                 'lib/liblldb*', 'lib/libpython*', 'lib/python*', 'lib/site-packages',
                 'lib/libxml2*', 'lib/libedit*', 'lib/libncurses*', 'lib/libform*',
                 'lib/libpanel*', 'lib/liblzma*', 'lib/libwinpthread*', 'lib/libc++*',
-                'lib/libc_musl*', 'lib/libunwind*', 'lib/libsimpleperf_readelf.a', 'lib/LLVMPolly.so',
+                'lib/libc_musl*', 'lib/libjemalloc5*', 'lib/LICENSE.musl', 'lib/libunwind*',
+                'lib/libsimpleperf_readelf.a', 'lib/LLVMPolly.so',
                 'lib/*-linux-*', 'lib/*-windows-*')
         rm_glob(ONDK_DIR, 'ndk-gdb*', 'ndk-lldb*', 'ndk-stack*',
-                'shader-tools', 'sources/third_party/shaderc',
+                f'prebuilt/{self.ndk_dirname}/lib64',
                 f'simpleperf/bin/{self.os_name}')
-        rm_glob(prebuilt_bin, 'ndk-gdb*', 'ndkgdb.pyz', 'ndk-stack*', 'ndkstack.pyz',
-                'yasm*', 'ytasm*', 'vsyasm*')
+        rm_glob(prebuilt_bin, 'ndk-gdb*', 'ndkgdb.pyz', 'ndk-stack*', 'ndkstack.pyz')
 
         return {p: sha256_file(p) for p in self.iter_host_binaries()}
 
@@ -713,15 +688,18 @@ class Host:
 
 class LinuxHost(Host):
     os_name = 'linux'
-    ndk_dirname = 'linux-x86_64'
     dyn_ext = 'so'
 
     def __init__(self, arch: str):
         super().__init__(arch)
+        self.ndk_dirname = 'linux-arm64' if arch == 'aarch64' else 'linux-x86_64'
         self.triple = f'{arch}-unknown-linux-gnu'
         suffix = os.environ.get('LINUX_HOST_LLVM_SUFFIX', '')
         self.cc = f'clang{suffix}'
         self.cxx = f'clang++{suffix}'
+
+    def ndk_zip_name(self) -> str:
+        return f'android-ndk-{NDK_VERSION}-{self.ndk_dirname}.zip'
 
     def is_host_binary(self, path: Path) -> bool:
         if path.is_symlink() or not path.is_file():
@@ -883,8 +861,8 @@ class WindowsHost(Host):
             pe = f.read(6)
         return len(pe) == 6 and pe[:4] == b'PE\x00\x00' and int.from_bytes(pe[4:6], 'little') == 0x20b
 
-    def extra_ndk_repos(self) -> list[str]:
-        return ['platform/ndk']
+    def extra_ndk_repos(self) -> list[tuple[str, str]]:
+        return [('platform/ndk', 'mirror-goog-main-ndk')]
 
     def tools_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
         return super().tools_cmake_cfg(prefix) | {
@@ -1066,7 +1044,7 @@ def main():
         'build-rust': host.build_rust,
         'package':    host.package,
         'dist':       lambda: (rm_rf(DIST_DIR), host.dist()),
-        'clean':      lambda: (rm_rf(SRC_DIR, BUILD_DIR, OUT_DIR, DIST_DIR), rm_glob(ROOT, 'android-ndk-*.zip*')),
+        'clean':      lambda: rm_rf(SRC_DIR, BUILD_DIR, OUT_DIR, DIST_DIR),
     }
 
     parser = argparse.ArgumentParser(description='Build and package Oxidized NDK (ONDK)')
