@@ -29,7 +29,6 @@ import xml.etree.ElementTree as ET
 
 RUST_VERSION = '1.100.0'
 ZLIB_VERSION = '2.3.3'
-YASM_COMMIT = '09d1bc90ed53d0ec3e9b074f111058cbf262ed56'
 NDK_VERSION = 'r30'
 OUTPUT_VERSION = 'r30.2'
 
@@ -409,7 +408,7 @@ class Host:
         return []
 
     def clone_ndk(self):
-        ndk_dirs = ('llvm-project', 'llvm_android', 'toolchain-utils', 'zstd', 'zlib', 'shaderc', 'make', 'yasm', 'ndk')
+        ndk_dirs = ('llvm-project', 'llvm_android', 'toolchain-utils', 'zstd', 'zlib', 'make', 'ndk')
         rm_rf(*(SRC_DIR / name for name in ndk_dirs))
 
         ndk_tag = f'ndk-{NDK_VERSION}'
@@ -423,26 +422,20 @@ class Host:
         manifest_xml = gitiles_text(f'{prebuilt_path}/{manifest_name}')
         revs = {p.attrib['name']: p.attrib['revision'] for p in ET.fromstring(manifest_xml).findall('project')}
 
-        top_ndk_repos = ['platform/external/shaderc/shaderc', 'toolchain/make', *self.extra_ndk_repos()]
+        top_ndk_repos = ['toolchain/make', *self.extra_ndk_repos()]
         parallel(
             lambda: clone_bundle('toolchain/llvm_android', revs['toolchain/llvm_android']),
             lambda: clone_bundle('platform/external/toolchain-utils', revs['platform/external/toolchain-utils']),
             lambda: clone_bundle('platform/external/zstd', revs['platform/external/zstd']),
             lambda: git_clone_branch('https://github.com/zlib-ng/zlib-ng', ZLIB_VERSION, 'zlib'),
             *(lambda r=repo: clone_bundle(r, ndk_tag) for repo in top_ndk_repos),
-            lambda: clone_sha('https://github.com/yasm/yasm', YASM_COMMIT),
         )
 
         sys.path.insert(0, str(SRC_DIR / 'llvm_android/src'))
         from llvm_android import android_version
         llvm_sha = android_version.get_git_sha()
 
-        parallel(
-            lambda: clone_sha('https://github.com/llvm/llvm-project', llvm_sha),
-            lambda: clone_bundle('platform/external/shaderc/glslang', ndk_tag, 'shaderc/third_party/glslang'),
-            lambda: clone_bundle('platform/external/shaderc/spirv-headers', ndk_tag, 'shaderc/third_party/spirv-headers'),
-            lambda: clone_bundle('platform/external/shaderc/spirv-tools', ndk_tag, 'shaderc/third_party/spirv-tools'),
-        )
+        clone_sha('https://github.com/llvm/llvm-project', llvm_sha)
 
         apply_patch(SRC_DIR / 'make', PATCHES_DIR / 'fix_make_glibc.patch')
 
@@ -487,18 +480,11 @@ class Host:
     def build_tools(self):
         tools_out = OUT_DIR / 'tools'
         rm_rf(tools_out)
-        specs: list[tuple[str, dict[str, str | Path]]] = [
-            ('shaderc', {
-                'SHADERC_SKIP_TESTS': 'ON',
-                'SHADERC_SKIP_EXAMPLES': 'ON',
-                'SHADERC_SKIP_COPYRIGHT_CHECK': 'ON',
-                'SPIRV-Headers_SOURCE_DIR': SRC_DIR / 'shaderc/third_party/spirv-headers',
-            }),
-            ('make', {'CMAKE_C_STANDARD': '17'}),
-            ('yasm', {'BUILD_SHARED_LIBS': 'OFF', 'YASM_BUILD_TESTS': 'OFF'}),
-        ]
-        for name, extra in specs:
-            self.cmake_install(SRC_DIR / name, BUILD_DIR / name, self.tools_cmake_cfg(tools_out) | extra)
+        self.cmake_install(
+            SRC_DIR / 'make',
+            BUILD_DIR / 'make',
+            self.tools_cmake_cfg(tools_out) | {'CMAKE_C_STANDARD': '17'},
+        )
 
     def llvm_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
         ver_src = (SRC_DIR / 'llvm_android/src/llvm_android/android_version.py').read_text()
@@ -630,14 +616,15 @@ class Host:
 
         rm_glob(llvm_dir,
                 'python3', 'musl',
-                'bin/lldb*', 'bin/liblldb*', 'bin/libxml2*', 'bin/libwinpthread*',
+                'bin/lldb*', 'bin/liblldb*', 'bin/libxml2*', 'bin/libwinpthread*', 'bin/yasm*',
                 'lib/liblldb*', 'lib/libpython*', 'lib/python*', 'lib/site-packages',
                 'lib/libxml2*', 'lib/libedit*', 'lib/libncurses*', 'lib/libform*',
                 'lib/libpanel*', 'lib/liblzma*', 'lib/libwinpthread*', 'lib/libc++*',
                 'lib/libc_musl*', 'lib/libunwind*', 'lib/libsimpleperf_readelf.a', 'lib/LLVMPolly.so',
                 'lib/*-linux-*', 'lib/*-windows-*')
         rm_glob(ONDK_DIR, 'ndk-gdb*', 'ndk-lldb*', 'ndk-stack*',
-                f'shader-tools/{self.ndk_dirname}/libc++*', f'simpleperf/bin/{self.os_name}')
+                'shader-tools', 'sources/third_party/shaderc',
+                f'simpleperf/bin/{self.os_name}')
         rm_glob(prebuilt_bin, 'ndk-gdb*', 'ndkgdb.pyz', 'ndk-stack*', 'ndkstack.pyz',
                 'yasm*', 'ytasm*', 'vsyasm*')
 
@@ -669,16 +656,13 @@ class Host:
         rust_dir = ONDK_DIR / 'toolchains/rust'
         llvm_dir = ONDK_DIR / f'toolchains/llvm/prebuilt/{self.ndk_dirname}'
         prebuilt_bin = ONDK_DIR / f'prebuilt/{self.ndk_dirname}/bin'
-        shader_tools = ONDK_DIR / f'shader-tools/{self.ndk_dirname}'
 
         copy_tree(OUT_DIR / 'rust', rust_dir)
         for old in rust_dir.rglob('*.old'):
             rm_rf(old)
 
         self.wire_ndk_toolchains(rust_dir, llvm_dir)
-
-        for target_dir in (llvm_dir / 'bin', prebuilt_bin, shader_tools):
-            overlay_dir(OUT_DIR / 'tools/bin', target_dir, ignore_suffix='.dll')
+        overlay_dir(OUT_DIR / 'tools/bin', prebuilt_bin, ignore_suffix='.dll')
 
         # Verify every upstream host binary was replaced and no symlinks are broken
         unreplaced = [
@@ -903,11 +887,9 @@ class WindowsHost(Host):
         return ['platform/ndk']
 
     def tools_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
-        cfg = super().tools_cmake_cfg(prefix)
-        return cfg | {
+        return super().tools_cmake_cfg(prefix) | {
             'CMAKE_C_COMPILER': 'clang',
             'CMAKE_CXX_COMPILER': 'clang++',
-            'CMAKE_CXX_FLAGS': f"{cfg['CMAKE_CXX_FLAGS']} -include type_traits",
             'CMAKE_EXE_LINKER_FLAGS': '-static',
             'CMAKE_SHARED_LINKER_FLAGS': '-static',
         }
