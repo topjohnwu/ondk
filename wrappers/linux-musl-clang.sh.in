@@ -1,0 +1,15 @@
+#!/bin/sh
+unset LD_LIBRARY_PATH
+exec @REAL@ \
+    --target=@TRIPLE@ \
+    --sysroot=@SYSROOT@ \
+    -resource-dir=@CLANG_RES@ \
+    --rtlib=compiler-rt \
+    --unwindlib=libunwind \
+    -fuse-ld=lld \
+    -D_LARGEFILE64_SOURCE=1 \
+    -include stdc-predef.h \
+    -Wl,-z,stack-size=2097152 \
+    -Wno-unused-command-line-argument \
+    @EXTRA_FLAGS@ \
+    "$@"

@@ -40,7 +40,7 @@ jobs:
         run: |
           LLVM_VER=${LINUX_HOST_LLVM_SUFFIX#-}
           curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s -- "$LLVM_VER"
-          sudo apt-get -y install cmake ninja-build binutils-dev "libc++-$LLVM_VER-dev" "libc++abi-$LLVM_VER-dev"
+          sudo apt-get -y install cmake ninja-build bubblewrap
           ./build.py
 
       - name: Upload build artifact

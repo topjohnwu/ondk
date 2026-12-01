@@ -1,0 +1,15 @@
+#!/bin/sh
+# Handle two host/build mismatches when using glibc stage0 with --build <musl>:
+# 1. x.py's bootstrap build (RUSTC_STAGE unset) injects `-C linker=<musl-shim>` -> use host_cc.
+# 2. stage>=1 Mode::Std build scripts (RUSTC_STAGE != 0) omit --target -> target musl.
+case " $* " in
+    *" --target "*|*" --target="*|*" -vV "*|*" --version "*|*" -V "*|*" --print "*|*" --print="*) ;;
+    *)
+        if [ -z "${RUSTC_STAGE:-}" ]; then
+            set -- "$@" -C linker=@HOST_CC@
+        elif [ "${RUSTC_STAGE}" != "0" ]; then
+            set -- --target "${CFG_COMPILER_BUILD_TRIPLE}" "$@"
+        fi
+        ;;
+esac
+exec @REAL@ "$@"

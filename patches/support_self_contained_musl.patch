@@ -1,0 +1,22 @@
+diff --git a/compiler/rustc_target/src/spec/base/linux_musl.rs b/compiler/rustc_target/src/spec/base/linux_musl.rs
+index b459e1dc5..42b528098 100644
+--- a/compiler/rustc_target/src/spec/base/linux_musl.rs
++++ b/compiler/rustc_target/src/spec/base/linux_musl.rs
+@@ -1,11 +1,15 @@
+-use crate::spec::{Env, LinkSelfContainedDefault, TargetOptions, base, crt_objects};
++use crate::spec::{
++    Cc, Env, LinkSelfContainedDefault, LinkerFlavor, Lld, TargetOptions, base, crt_objects,
++};
+ 
+ pub(crate) fn opts() -> TargetOptions {
+     TargetOptions {
+         env: Env::Musl,
++        linker: Some("musl-clang".into()),
++        linker_flavor: LinkerFlavor::Gnu(Cc::Yes, Lld::Yes),
+         pre_link_objects_self_contained: crt_objects::pre_musl_self_contained(),
+         post_link_objects_self_contained: crt_objects::post_musl_self_contained(),
+-        link_self_contained: LinkSelfContainedDefault::InferredForMusl,
++        link_self_contained: LinkSelfContainedDefault::True,
+         ..base::linux::opts()
+     }
+ }

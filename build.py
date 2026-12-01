@@ -18,6 +18,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import tomllib
 import types
@@ -39,6 +41,7 @@ BUILD_DIR = ROOT / 'build'
 OUT_DIR = ROOT / 'out'
 DIST_DIR = ROOT / 'dist'
 PATCHES_DIR = ROOT / 'patches'
+WRAPPERS_DIR = ROOT / 'wrappers'
 ONDK_DIR = OUT_DIR / f'ondk-{OUTPUT_VERSION}'
 
 
@@ -196,6 +199,7 @@ def copy_symlink(src_link: Path, dst_link: Path):
 
 def symlink_rel(target: Path, link: Path, *, is_dir: bool | None = None):
     rm_rf(link)
+    link.parent.mkdir(parents=True, exist_ok=True)
     rel = os.path.relpath(target, link.parent)
     if os.name == 'nt':
         rel = rel.replace('/', '\\')
@@ -272,6 +276,18 @@ def dump_toml(data: dict[str, Any], prefix: str = '') -> str:
             sub = f'{prefix}.{k}' if prefix else k
             blocks.append(dump_toml(v, sub).rstrip('\n'))
     return '\n\n'.join(blocks) + '\n'
+
+
+def gitiles_extract(path: str, dest: Path):
+    print(f"Downloading archive '{path}' into '{dest}'...", flush=True)
+    rm_rf(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = dest.with_suffix('.tar.gz')
+    rm_rf(archive)
+    run(['curl', '-fSL', '--retry', '3', '-o', archive, f'{AOSP_URL}/{path}'])
+    with tarfile.open(archive, mode='r:gz') as tf:
+        tf.extractall(dest, filter='tar')
+    archive.unlink()
 
 
 def extract_var(py_src: str, name: str) -> str:
@@ -371,14 +387,17 @@ class Host:
         if targets:
             run([*self.strip_cmd(), *targets], cwd=ONDK_DIR)
 
-    def cmake_install(self, src: Path, build_dir: Path, cfg: dict[str, str | Path]):
+    def cmake_install(self, src: Path, build_dir: Path, cfg: dict[str, str | Path], *, env: dict[str, str] | None = None):
         defs = [f'-D{k}={v.as_posix() if isinstance(v, Path) else v}' for k, v in cfg.items()]
-        run(['cmake', '-G', 'Ninja', '-S', src, '-B', build_dir, *defs])
-        run(['cmake', '--build', build_dir, '--target', 'install'])
+        run(['cmake', '-G', 'Ninja', '-S', src, '-B', build_dir, *defs], env=env)
+        run(['cmake', '--build', build_dir, '--target', 'install'], env=env)
 
     # -- Clone Stage ----------------------------------------------------------
 
     def extra_ndk_repos(self) -> list[tuple[str, str]]:
+        return []
+
+    def extra_clone_tasks(self, revs: dict[str, str]) -> list[Callable[[], object]]:
         return []
 
     def download_ndk(self) -> Path:
@@ -394,7 +413,10 @@ class Host:
         return ndk_zip
 
     def clone_ndk(self):
-        ndk_dirs = ('llvm-project', 'llvm_android', 'toolchain-utils', 'zstd', 'zlib', 'make', 'ndk')
+        ndk_dirs = (
+            'llvm-project', 'llvm_android', 'toolchain-utils', 'zstd', 'zlib',
+            'make', 'ndk', 'musl-sysroot',
+        )
         rm_rf(*(SRC_DIR / name for name in ndk_dirs))
 
         ndk_zip = self.download_ndk()
@@ -414,6 +436,7 @@ class Host:
             lambda: clone_bundle('platform/external/zstd', revs['platform/external/zstd']),
             lambda: git_clone_branch('https://github.com/zlib-ng/zlib-ng', ZLIB_VERSION, 'zlib'),
             *(lambda r=repo, b=branch: git_clone_branch(f'{AOSP_URL}/{r}', b) for repo, branch in top_ndk_repos),
+            *self.extra_clone_tasks(revs),
         )
 
         sys.path.insert(0, str(SRC_DIR / 'llvm_android/src'))
@@ -422,7 +445,7 @@ class Host:
 
         clone_sha('https://github.com/llvm/llvm-project', llvm_sha)
 
-        apply_patch(SRC_DIR / 'make', PATCHES_DIR / 'fix_make_glibc.patch')
+        apply_patch(SRC_DIR / 'make', PATCHES_DIR / 'support_make_musl.patch')
 
         if os.name == 'nt':
             sys.modules.setdefault('fcntl', types.ModuleType('fcntl'))
@@ -444,7 +467,12 @@ class Host:
             git('config', 'set', '-f', '.gitmodules', f'submodule.{sub}.update', 'none', cwd=rust_dir)
         git('submodule', 'update', '--init', '--depth=1', cwd=rust_dir)
 
-        for patch_name in ('support_ndk_llvm_r31.patch', 'support_static_libcxx.patch', 'support_external_lld.patch'):
+        for patch_name in (
+            'support_ndk_llvm_r31.patch',
+            'support_static_libcxx.patch',
+            'support_external_lld.patch',
+            'support_self_contained_musl.patch',
+        ):
             apply_patch(rust_dir, PATCHES_DIR / patch_name)
 
         symlink_rel(SRC_DIR / 'llvm-project', rust_dir / 'src/llvm-project', is_dir=True)
@@ -690,13 +718,34 @@ class LinuxHost(Host):
     os_name = 'linux'
     dyn_ext = 'so'
 
+    FORBIDDEN_NEEDED = (
+        'libc.so.6', 'libm.so.6', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1',
+        'libgcc_s.so.1', 'libstdc++.so.6',
+    )
+    TOOLS_RPATH = '$ORIGIN/../lib:$ORIGIN/../../../toolchains/rust/lib'
+
     def __init__(self, arch: str):
         super().__init__(arch)
         self.ndk_dirname = 'linux-arm64' if arch == 'aarch64' else 'linux-x86_64'
-        self.triple = f'{arch}-unknown-linux-gnu'
+        self.triple = f'{arch}-unknown-linux-musl'
         suffix = os.environ.get('LINUX_HOST_LLVM_SUFFIX', '')
-        self.cc = f'clang{suffix}'
-        self.cxx = f'clang++{suffix}'
+        self.host_cc = f'clang{suffix}'
+        self.host_cxx = f'clang++{suffix}'
+        self.sysroot = OUT_DIR / 'musl-sysroot'
+        self.clang_res = self.sysroot / 'clang-res'
+        self.shim_dir = BUILD_DIR / 'musl-shims'
+        self.cc = str(self.shim_dir / 'clang')
+        self.cxx = str(self.shim_dir / 'clang++')
+        self.stage0_dir: Path | None = None
+
+    def extra_clone_tasks(self, revs: dict[str, str]) -> list[Callable[[], object]]:
+        bt_rev = revs['platform/prebuilts/build-tools']
+        return [
+            lambda: gitiles_extract(
+                f'platform/prebuilts/build-tools/+archive/{bt_rev}/sysroots/{self.triple}.tar.gz',
+                SRC_DIR / 'musl-sysroot',
+            ),
+        ]
 
     def ndk_zip_name(self) -> str:
         return f'android-ndk-{NDK_VERSION}-{self.ndk_dirname}.zip'
@@ -711,33 +760,321 @@ class LinuxHost(Host):
         endian = 'little' if hdr[5] == 1 else 'big'
         return int.from_bytes(hdr[16:18], endian) in (2, 3)  # ET_EXEC, ET_DYN
 
+    def ensure_musl_shims(self):
+        rm_rf(self.shim_dir)
+        self.shim_dir.mkdir(parents=True, exist_ok=True)
+        template = (WRAPPERS_DIR / 'linux-musl-clang.sh.in').read_text()
+        specs = (
+            ('clang', self.host_cc, f'-L{shlex.quote((self.sysroot / "lib").as_posix())}'),
+            (
+                'clang++',
+                self.host_cxx,
+                f'-stdlib=libc++ -nostdinc++ -isystem {shlex.quote((self.sysroot / "include/c++/v1").as_posix())} '
+                f'-L{shlex.quote((self.sysroot / "lib").as_posix())} -D_LIBCPP_HAS_MUSL_LIBC',
+            ),
+        )
+        for name, host_tool, extra_flags in specs:
+            real_path = shutil.which(host_tool)
+            if not real_path:
+                sys.exit(f'Host compiler not found on PATH: {host_tool}')
+            shim = self.shim_dir / name
+            shim.write_text(
+                template
+                .replace('@REAL@', shlex.quote(real_path))
+                .replace('@TRIPLE@', shlex.quote(self.triple))
+                .replace('@SYSROOT@', shlex.quote(self.sysroot.as_posix()))
+                .replace('@CLANG_RES@', shlex.quote(self.clang_res.as_posix()))
+                .replace('@EXTRA_FLAGS@', extra_flags)
+            )
+            shim.chmod(0o755)
+
+    def build_musl_sysroot(self):
+        rm_rf(self.sysroot)
+        copy_tree(SRC_DIR / 'musl-sysroot', self.sysroot)
+        rm_rf(self.sysroot / 'lib/libz.a', self.sysroot / 'include/zlib.h', self.sysroot / 'include/zconf.h')
+        (self.sysroot / 'usr').symlink_to('.')
+
+        host_res = Path(subprocess.check_output([self.host_cc, '-print-resource-dir'], text=True).strip())
+        self.clang_res.mkdir(parents=True, exist_ok=True)
+        (self.clang_res / 'include').symlink_to(host_res / 'include')
+
+        cross_base: dict[str, str | Path] = {
+            'CMAKE_BUILD_TYPE': 'Release',
+            'CMAKE_C_COMPILER': self.host_cc,
+            'CMAKE_ASM_COMPILER': self.host_cc,
+            'CMAKE_C_COMPILER_TARGET': self.triple,
+            'CMAKE_ASM_COMPILER_TARGET': self.triple,
+            'CMAKE_SYSROOT': self.sysroot,
+            'CMAKE_TRY_COMPILE_TARGET_TYPE': 'STATIC_LIBRARY',
+        }
+
+        # Build compiler-rt builtins for the musl target
+        self.cmake_install(
+            SRC_DIR / 'llvm-project/compiler-rt/lib/builtins',
+            BUILD_DIR / 'compiler-rt-builtins',
+            cross_base | {
+                'CMAKE_INSTALL_PREFIX': self.clang_res,
+                'CMAKE_C_FLAGS': f'-Os -fomit-frame-pointer -fPIC --target={self.triple} --sysroot={self.sysroot.as_posix()}',
+                'COMPILER_RT_DEFAULT_TARGET_ONLY': 'ON',
+            },
+        )
+        builtins_lib = next(self.clang_res.rglob('libclang_rt.builtins*.a'))
+        expected = Path(subprocess.check_output([
+            self.host_cc, f'--target={self.triple}', f'-resource-dir={self.clang_res}',
+            '--rtlib=compiler-rt', '-print-libgcc-file-name',
+        ], text=True).strip())
+        if expected.resolve() != builtins_lib.resolve():
+            expected.parent.mkdir(parents=True, exist_ok=True)
+            copy_file(builtins_lib, expected)
+
+        # Build static libunwind, libc++abi, and libc++ targeting musl
+        rt_flags = f'-resource-dir={self.clang_res.as_posix()} -D_LARGEFILE64_SOURCE=1 -include stdc-predef.h'
+        self.cmake_install(
+            SRC_DIR / 'llvm-project/runtimes',
+            BUILD_DIR / 'musl-runtimes',
+            cross_base | {
+                'CMAKE_INSTALL_PREFIX': self.sysroot,
+                'CMAKE_CXX_COMPILER': self.host_cxx,
+                'CMAKE_CXX_COMPILER_TARGET': self.triple,
+                'CMAKE_POSITION_INDEPENDENT_CODE': 'ON',
+                'CMAKE_C_FLAGS': rt_flags,
+                'CMAKE_CXX_FLAGS': rt_flags,
+                'LLVM_ENABLE_RUNTIMES': 'libunwind;libcxxabi;libcxx',
+                'LLVM_ENABLE_PER_TARGET_RUNTIME_DIR': 'OFF',
+                'LLVM_HOST_TRIPLE': self.triple,
+                'LLVM_DEFAULT_TARGET_TRIPLE': self.triple,
+                'LIBUNWIND_USE_COMPILER_RT': 'ON',
+                'LIBUNWIND_ENABLE_SHARED': 'OFF',
+                'LIBUNWIND_HAS_DL_LIB': 'OFF',
+                'LIBUNWIND_HAS_PTHREAD_LIB': 'OFF',
+                'LIBCXXABI_USE_COMPILER_RT': 'ON',
+                'LIBCXXABI_ENABLE_STATIC_UNWINDER': 'ON',
+                'LIBCXXABI_ENABLE_SHARED': 'OFF',
+                'LIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL': 'OFF',
+                'LIBCXXABI_HAS_DL_LIB': 'OFF',
+                'LIBCXXABI_HAS_PTHREAD_LIB': 'OFF',
+                'LIBCXX_USE_COMPILER_RT': 'ON',
+                'LIBCXX_HAS_MUSL_LIBC': 'ON',
+                'LIBCXX_ENABLE_SHARED': 'OFF',
+                'LIBCXX_ENABLE_STATIC_ABI_LIBRARY': 'ON',
+                'LIBCXX_HAS_PTHREAD_LIB': 'OFF',
+                'LIBCXX_HAS_RT_LIB': 'OFF',
+                'LIBCXX_HAS_ATOMIC_LIB': 'OFF',
+                'LIBCXX_INCLUDE_TESTS': 'OFF',
+            },
+        )
+
+        self.ensure_musl_shims()
+
+    def cmake_install(self, src: Path, build_dir: Path, cfg: dict[str, str | Path], *, env: dict[str, str] | None = None):
+        if env is None and (self.sysroot / 'lib/libc_musl.so').is_file():
+            env = os.environ.copy()
+            prev = env.get('LD_LIBRARY_PATH')
+            musl_lib = str(self.sysroot / 'lib')
+            env['LD_LIBRARY_PATH'] = f'{musl_lib}:{prev}' if prev else musl_lib
+        super().cmake_install(src, build_dir, cfg, env=env)
+
     def tools_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
         cfg = super().tools_cmake_cfg(prefix)
         return cfg | {
             'CMAKE_C_COMPILER': self.cc,
             'CMAKE_CXX_COMPILER': self.cxx,
-            'CMAKE_CXX_FLAGS': f"{cfg['CMAKE_CXX_FLAGS']} -stdlib=libc++",
+            'CMAKE_INSTALL_RPATH': self.TOOLS_RPATH,
+            'CMAKE_BUILD_WITH_INSTALL_RPATH': 'ON',
             'CMAKE_EXE_LINKER_FLAGS': '-fuse-ld=lld -static-libstdc++',
             'CMAKE_SHARED_LINKER_FLAGS': '-fuse-ld=lld -static-libstdc++',
         }
 
     def llvm_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
         return super().llvm_cmake_cfg(prefix) | {
-            'LLVM_BINUTILS_INCDIR': '/usr/include',
             'CMAKE_C_COMPILER': self.cc,
             'CMAKE_CXX_COMPILER': self.cxx,
             'LLVM_USE_LINKER': 'lld',
             'LLVM_STATIC_LINK_CXX_STDLIB': 'ON',
             'LLVM_ENABLE_LIBCXX': 'ON',
+            'CMAKE_EXE_LINKER_FLAGS': '-ljemalloc5',
         }
 
+    def build_llvm(self):
+        self.build_musl_sysroot()
+        # Pre-stage musl runtime libs into build/llvm/lib so just-built tblgen tools run via relinterp
+        llvm_build_lib = BUILD_DIR / 'llvm/lib'
+        llvm_build_lib.mkdir(parents=True, exist_ok=True)
+        for lib in ('libc_musl.so', 'libjemalloc5.so'):
+            copy_file(self.sysroot / 'lib' / lib, llvm_build_lib / lib)
+        super().build_llvm()
+        # Stage musl runtime libs into out/llvm/lib so out/llvm/bin/* (llvm-config, llvm-strip) run directly
+        for lib in ('libc_musl.so', 'libjemalloc5.so'):
+            copy_file(self.sysroot / 'lib' / lib, OUT_DIR / 'llvm/lib' / lib)
+
+    def prepare_stage0(self) -> Path:
+        """Prepare a glibc stage0 toolchain capable of bootstrapping `--build <musl>`.
+
+        Upstream `*-unknown-linux-musl` stage0 `rustc`/`cargo` binaries dynamically require
+        `/lib/ld-musl-*.so.1` and musl `libgcc_s.so.1`, so they cannot run on a glibc build
+        host. Cross-bootstrapping with `--build <gnu> --host <musl>` is also unsuitable
+        because stage1 would link against a glibc LLVM rather than our musl `out/llvm`.
+
+        Instead, we drive `--build <musl>` with the glibc stage0 compiler plus the musl
+        `rust-std` component, redirect stage0's `-lgcc_s` to our musl `libunwind.a`, and
+        wrap `rustc` via `wrappers/linux-musl-rustc.sh.in` to bridge host/build mismatches.
+        """
+        # 1. Download the glibc stage0 toolchain (rustc, cargo, glibc rust-std) via Rust's
+        #    bootstrap.py to reuse src/stage0 checksums and build/rust/cache.
+        sys.path.insert(0, str(SRC_DIR / 'rust/src/bootstrap'))
+        try:
+            import bootstrap as rust_bs
+
+            args = rust_bs.FakeArgs()
+            args.build = f'{self.arch}-unknown-linux-gnu'
+            args.build_dir = str(BUILD_DIR / 'rust')
+            rb = rust_bs.RustBuild(args=args)
+            rb.download_toolchain()
+
+            # 2. Add the matching musl rust-std into stage0 so it can compile stage1 for musl.
+            stage0_dir = Path(rb.bin_root())
+            stage0_musl_lib = stage0_dir / f'lib/rustlib/{self.triple}/lib'
+            if not any(stage0_musl_lib.glob('libstd-*.rlib')):
+                ver, date = rb.stage0_compiler.version, rb.stage0_compiler.date
+                filename = f'rust-std-{ver}-{self.triple}.tar.xz'
+                tarball = Path(rb.build_dir) / 'cache' / date / filename
+                tarball.parent.mkdir(parents=True, exist_ok=True)
+                rust_bs.get(rb.download_url, f'dist/{date}/{filename}', str(tarball), rb.stage0_data)
+                rust_bs.unpack(str(tarball), '.tar.xz', str(stage0_dir), match=f'rust-std-{self.triple}')
+        finally:
+            sys.path.pop(0)
+
+        # 3. Redirect upstream stage0 musl rust-std's `-lgcc_s` (under `-crt-static`) to musl libunwind.a.
+        (stage0_musl_lib / 'libgcc_s.so').write_text(f'INPUT ( {(self.sysroot / "lib/libunwind.a").as_posix()} )\n')
+
+        # 4. Wrap stage0 rustc so x.py's bootstrap binary links with host_cc and stage>=1 build
+        #    scripts default to the musl build triple (see wrappers/linux-musl-rustc.sh.in).
+        rustc_bin, rustc_real = stage0_dir / 'bin/rustc', stage0_dir / 'bin/rustc.real'
+        if not rustc_real.is_file():
+            rustc_bin.rename(rustc_real)
+        template = (WRAPPERS_DIR / 'linux-musl-rustc.sh.in').read_text()
+        rustc_bin.write_text(
+            template
+            .replace('@HOST_CC@', shlex.quote(self.host_cc))
+            .replace('@REAL@', shlex.quote(rustc_real.as_posix()))
+        )
+        rustc_bin.chmod(0o755)
+        return stage0_dir
+
     def rust_bootstrap_cfg(self, env: dict[str, str]) -> dict[str, Any]:
-        env['LD_LIBRARY_PATH'] = str(OUT_DIR / 'llvm/lib')
+        env['LD_LIBRARY_PATH'] = f"{OUT_DIR / 'llvm/lib'}:{self.sysroot / 'lib'}"
+        env['LZMA_API_STATIC'] = '1'
+        env['PKG_CONFIG'] = 'false'
         cfg = super().rust_bootstrap_cfg(env)
+        assert self.stage0_dir is not None
+        cfg['build'] |= {
+            'rustc': (self.stage0_dir / 'bin/rustc').as_posix(),
+            'cargo': (self.stage0_dir / 'bin/cargo').as_posix(),
+        }
         cfg['llvm'] |= {'use-libcxx': True, 'static-libstdcpp': True}
-        cfg['rust'] |= {'bootstrap-override-lld': 'external'}
-        cfg['target'][self.triple] |= {'cc': self.cc, 'cxx': self.cxx, 'linker': self.cc}
+        cfg['rust'] |= {'bootstrap-override-lld': 'external', 'rpath': True}
+        cfg['target'][self.triple] |= {
+            'crt-static': False,
+            'musl-root': self.sysroot.as_posix(),
+            'llvm-libunwind': 'in-tree',
+            'allocator': 'jemalloc',
+            'cc': self.cc,
+            'cxx': self.cxx,
+            'linker': self.cc,
+        }
         return cfg
+
+    def build_rust(self):
+        self.ensure_musl_shims()
+        self.stage0_dir = self.prepare_stage0()
+        super().build_rust()
+
+    def wire_ndk_toolchains(self, rust_dir: Path, llvm_dir: Path):
+        super().wire_ndk_toolchains(rust_dir, llvm_dir)
+
+        llvm_bin = llvm_dir / 'bin'
+        rustlib = rust_dir / f'lib/rustlib/{self.triple}'
+        for name in ('ld.lld', 'ld64.lld', 'lld-link', 'wasm-ld'):
+            symlink_rel(llvm_bin / name, rustlib / 'bin/gcc-ld' / name)
+        symlink_rel(llvm_bin / 'clang', rustlib / 'bin/self-contained/musl-clang')
+        self_contained = rustlib / 'lib/self-contained'
+        symlink_rel(rust_dir / 'lib/libc_musl.so', self_contained / 'libc_musl.so')
+        for obj in ('libc.so', 'libc_musl_linker_object.o', 'relinterp.script'):
+            copy_file(self.sysroot / 'lib' / obj, self_contained / obj)
+
+        clang_lib = next((llvm_dir / 'lib/clang').glob('*/lib'))
+        builtins = next((self.clang_res / 'lib').rglob('libclang_rt.builtins*.a'))
+        for dst in (
+            clang_lib / f'{self.triple}/libclang_rt.builtins.a',
+            clang_lib / f'linux/libclang_rt.builtins-{self.arch}.a',
+        ):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            copy_file(builtins, dst)
+
+    def verify_isolation(self):
+        readobj = OUT_DIR / 'llvm/bin/llvm-readobj'
+        errors: list[str] = []
+        for p in self.iter_host_binaries():
+            rel = p.relative_to(ONDK_DIR).as_posix()
+            out = subprocess.check_output(
+                [str(readobj), '--elf-output-style=GNU', '-l', '-d', '-V', str(p)],
+                text=True, stderr=subprocess.DEVNULL,
+            )
+            if 'Requesting program interpreter:' in out or re.search(r'^\s+INTERP\s+', out, re.MULTILINE):
+                errors.append(f'{rel}: unexpected PT_INTERP')
+            needed = re.findall(r'\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]', out)
+            if bad := [n for n in needed if n in self.FORBIDDEN_NEEDED or n.startswith('ld-linux-')]:
+                errors.append(f'{rel}: forbidden DT_NEEDED {bad}')
+            if 'GLIBC_' in out:
+                errors.append(f'{rel}: references GLIBC_* versioned symbols')
+            if not (p.name.endswith('.so') or '.so.' in p.name):
+                rpaths = re.findall(r'\((?:RUNPATH|RPATH)\)\s+Library (?:runpath|rpath):\s+\[([^\]]+)\]', out)
+                entries = [e for e in ':'.join(rpaths).split(':') if e]
+                for lib in ('libc_musl.so', 'libjemalloc5.so'):
+                    if lib in needed and not any((Path(e.replace('$ORIGIN', str(p.parent)).replace('${ORIGIN}', str(p.parent))) / lib).exists() for e in entries):
+                        errors.append(f'{rel}: DT_RUNPATH {rpaths} does not resolve {lib}')
+        if errors:
+            sys.exit('Error: Linux musl isolation audit failed:\n  ' + '\n  '.join(errors))
+
+        if not shutil.which('bwrap'):
+            sys.exit('Error: bwrap (bubblewrap) not found on PATH')
+        llvm_bin = f'/ondk/toolchains/llvm/prebuilt/{self.ndk_dirname}/bin'
+        rust_bin = '/ondk/toolchains/rust/bin'
+        base_bwrap: list[str | Path] = [
+            'bwrap', '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev',
+            '--ro-bind', ONDK_DIR, '/ondk', '--clearenv', '--setenv', 'HOME', '/tmp',
+        ]
+        checks: list[list[str | Path]] = [
+            [f'{llvm_bin}/clang', '--version'],
+            [f'{llvm_bin}/ld.lld', '--version'],
+            [f'/ondk/prebuilt/{self.ndk_dirname}/bin/make', '--version'],
+            [f'{rust_bin}/rustc', '-vV'],
+            [f'{rust_bin}/cargo', '--version'],
+            [f'{rust_bin}/clippy-driver', '--version'],
+            [f'{rust_bin}/rustfmt', '--version'],
+            [f'{rust_bin}/rust-analyzer', '--version'],
+            ['--setenv', 'RUST_ANALYZER_INTERNALS_DO_NOT_USE', '1',
+             '/ondk/toolchains/rust/libexec/rust-analyzer-proc-macro-srv', '--version'],
+        ]
+        for cmd in checks:
+            run([*base_bwrap, '--tmpfs', '/tmp', *cmd])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / 'pm.rs').write_text(
+                'extern crate proc_macro;\n'
+                '#[proc_macro]\n'
+                'pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }\n'
+            )
+            (tmp_dir / 'main.rs').write_text('fn main() { assert_eq!(pm::id!(42), 42); }\n')
+            run_tmp: list[str | Path] = [*base_bwrap, '--bind', tmp_dir, '/tmp']
+            run([*run_tmp, f'{rust_bin}/rustc', '--crate-type', 'proc-macro', '/tmp/pm.rs', '-o', '/tmp/libpm.so'])
+            run([*run_tmp, f'{rust_bin}/rustc', '--extern', 'pm=/tmp/libpm.so', '/tmp/main.rs', '-o', '/tmp/main'])
+            run([*run_tmp, '/tmp/main'])
+
+    def package(self):
+        super().package()
+        self.verify_isolation()
 
 
 class DarwinHost(Host):
@@ -807,7 +1144,7 @@ class DarwinHost(Host):
         shim_dir = BUILD_DIR / 'cc-shims'
         rm_rf(shim_dir)
         shim_dir.mkdir(parents=True, exist_ok=True)
-        template = (ROOT / 'darwin-clang.sh.in').read_text()
+        template = (WRAPPERS_DIR / 'darwin-clang.sh.in').read_text()
         target = shlex.quote(self.triple)
         for tool in ('clang', 'clang++'):
             shim = shim_dir / tool
