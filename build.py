@@ -352,13 +352,21 @@ class Host:
     host_cc: str = ''
     host_cxx: str = ''
     runtimes_triple: str = ''
+    build_cxx_runtimes: bool = True
 
     def __init__(self, arch: str):
         self.arch = arch
+        self.shim_dir = BUILD_DIR / 'shims'
+        self.cc = (self.shim_dir / f'clang{self.exe_suffix}').as_posix()
+        self.cxx = (self.shim_dir / f'clang++{self.exe_suffix}').as_posix()
 
     @property
-    def runtimes_dir(self) -> Path | None:
-        return None
+    def runtimes_dir(self) -> Path:
+        raise NotImplementedError
+
+    @property
+    def clang_res(self) -> Path:
+        return self.runtimes_dir / 'clang-res'
 
     def ndk_zip_name(self) -> str:
         return f'android-ndk-{NDK_VERSION}-{self.os_name}.zip'
@@ -487,8 +495,7 @@ class Host:
     # -- Build Stage: Runtimes, LLVM, Tools & Rust ----------------------------
 
     def prepare_runtimes_dir(self):
-        if self.runtimes_dir is not None:
-            rm_rf(self.runtimes_dir)
+        rm_rf(self.runtimes_dir)
 
     def builtins_cmake_cfg(self) -> dict[str, str | Path]:
         return {}
@@ -500,17 +507,11 @@ class Host:
         pass
 
     def build_runtimes(self):
-        # Build compiler-rt builtins + libunwind/libc++abi/libc++ with Host Clang.
-        rt_dir = self.runtimes_dir
-        if rt_dir is None:
-            return
-        clang_res = rt_dir / 'clang-res'
+        # Build compiler-rt builtins (+ libunwind/libc++abi/libc++ when enabled) with Host Clang.
         triple = self.runtimes_triple or self.triple
 
         self.prepare_runtimes_dir()
-        host_res = Path(subprocess.check_output([self.host_cc, '-print-resource-dir'], text=True).strip())
-        clang_res.mkdir(parents=True, exist_ok=True)
-        (clang_res / 'include').symlink_to(host_res / 'include', target_is_directory=True)
+        self.clang_res.mkdir(parents=True, exist_ok=True)
 
         # Build compiler-rt builtins into clang_res
         self.cmake_install(
@@ -518,7 +519,7 @@ class Host:
             BUILD_DIR / 'compiler-rt-builtins',
             {
                 'CMAKE_BUILD_TYPE': 'Release',
-                'CMAKE_INSTALL_PREFIX': clang_res,
+                'CMAKE_INSTALL_PREFIX': self.clang_res,
                 'CMAKE_C_COMPILER': self.host_cc,
                 'CMAKE_ASM_COMPILER': self.host_cc,
                 'CMAKE_C_COMPILER_TARGET': triple,
@@ -530,42 +531,45 @@ class Host:
         )
 
         # Build libunwind, libc++abi, and libc++ into runtimes_dir
-        self.cmake_install(
-            SRC_DIR / 'llvm-project/runtimes',
-            BUILD_DIR / 'runtimes',
-            {
-                'CMAKE_BUILD_TYPE': 'Release',
-                'CMAKE_INSTALL_PREFIX': rt_dir,
-                'CMAKE_C_COMPILER': self.host_cc,
-                'CMAKE_CXX_COMPILER': self.host_cxx,
-                'CMAKE_ASM_COMPILER': self.host_cc,
-                'CMAKE_C_COMPILER_TARGET': triple,
-                'CMAKE_CXX_COMPILER_TARGET': triple,
-                'CMAKE_ASM_COMPILER_TARGET': triple,
-                'CMAKE_POSITION_INDEPENDENT_CODE': 'ON',
-                'LLVM_ENABLE_RUNTIMES': 'libunwind;libcxxabi;libcxx',
-                'LLVM_ENABLE_PER_TARGET_RUNTIME_DIR': 'OFF',
-                'LLVM_HOST_TRIPLE': triple,
-                'LLVM_DEFAULT_TARGET_TRIPLE': triple,
-                'LIBUNWIND_USE_COMPILER_RT': 'ON',
-                'LIBUNWIND_HAS_DL_LIB': 'OFF',
-                'LIBUNWIND_HAS_PTHREAD_LIB': 'OFF',
-                'LIBCXXABI_USE_COMPILER_RT': 'ON',
-                'LIBCXXABI_ENABLE_SHARED': 'OFF',
-                'LIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL': 'OFF',
-                'LIBCXXABI_HAS_DL_LIB': 'OFF',
-                'LIBCXXABI_HAS_PTHREAD_LIB': 'OFF',
-                'LIBCXX_USE_COMPILER_RT': 'ON',
-                'LIBCXX_ENABLE_STATIC_ABI_LIBRARY': 'ON',
-                'LIBCXX_ENABLE_ABI_LINKER_SCRIPT': 'OFF',
-                'LIBCXX_HAS_PTHREAD_LIB': 'OFF',
-                'LIBCXX_HAS_RT_LIB': 'OFF',
-                'LIBCXX_HAS_ATOMIC_LIB': 'OFF',
-                'LIBCXX_INCLUDE_TESTS': 'OFF',
-                'LIBCXXABI_INCLUDE_TESTS': 'OFF',
-                'LIBUNWIND_INCLUDE_TESTS': 'OFF',
-            } | self.runtimes_cmake_cfg(),
-        )
+        if self.build_cxx_runtimes:
+            host_res = Path(subprocess.check_output([self.host_cc, '-print-resource-dir'], text=True).strip())
+            (self.clang_res / 'include').symlink_to(host_res / 'include', target_is_directory=True)
+            self.cmake_install(
+                SRC_DIR / 'llvm-project/runtimes',
+                BUILD_DIR / 'runtimes',
+                {
+                    'CMAKE_BUILD_TYPE': 'Release',
+                    'CMAKE_INSTALL_PREFIX': self.runtimes_dir,
+                    'CMAKE_C_COMPILER': self.host_cc,
+                    'CMAKE_CXX_COMPILER': self.host_cxx,
+                    'CMAKE_ASM_COMPILER': self.host_cc,
+                    'CMAKE_C_COMPILER_TARGET': triple,
+                    'CMAKE_CXX_COMPILER_TARGET': triple,
+                    'CMAKE_ASM_COMPILER_TARGET': triple,
+                    'CMAKE_POSITION_INDEPENDENT_CODE': 'ON',
+                    'LLVM_ENABLE_RUNTIMES': 'libunwind;libcxxabi;libcxx',
+                    'LLVM_ENABLE_PER_TARGET_RUNTIME_DIR': 'OFF',
+                    'LLVM_HOST_TRIPLE': triple,
+                    'LLVM_DEFAULT_TARGET_TRIPLE': triple,
+                    'LIBUNWIND_USE_COMPILER_RT': 'ON',
+                    'LIBUNWIND_HAS_DL_LIB': 'OFF',
+                    'LIBUNWIND_HAS_PTHREAD_LIB': 'OFF',
+                    'LIBCXXABI_USE_COMPILER_RT': 'ON',
+                    'LIBCXXABI_ENABLE_SHARED': 'OFF',
+                    'LIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL': 'OFF',
+                    'LIBCXXABI_HAS_DL_LIB': 'OFF',
+                    'LIBCXXABI_HAS_PTHREAD_LIB': 'OFF',
+                    'LIBCXX_USE_COMPILER_RT': 'ON',
+                    'LIBCXX_ENABLE_STATIC_ABI_LIBRARY': 'ON',
+                    'LIBCXX_ENABLE_ABI_LINKER_SCRIPT': 'OFF',
+                    'LIBCXX_HAS_PTHREAD_LIB': 'OFF',
+                    'LIBCXX_HAS_RT_LIB': 'OFF',
+                    'LIBCXX_HAS_ATOMIC_LIB': 'OFF',
+                    'LIBCXX_INCLUDE_TESTS': 'OFF',
+                    'LIBCXXABI_INCLUDE_TESTS': 'OFF',
+                    'LIBUNWIND_INCLUDE_TESTS': 'OFF',
+                } | self.runtimes_cmake_cfg(),
+            )
 
         # Point Host Clang shims at our newly built builtins and runtimes
         self.ensure_shims(self_llvm=False)
@@ -574,6 +578,8 @@ class Host:
         return {
             'CMAKE_BUILD_TYPE': 'Release',
             'CMAKE_INSTALL_PREFIX': prefix,
+            'CMAKE_C_COMPILER': self.cc,
+            'CMAKE_CXX_COMPILER': self.cxx,
             'CMAKE_POLICY_VERSION_MINIMUM': '3.5',
             'CMAKE_C_FLAGS': '-Os -fomit-frame-pointer -w',
             'CMAKE_CXX_FLAGS': '-Os -fomit-frame-pointer -w -fno-rtti -fno-exceptions',
@@ -600,6 +606,8 @@ class Host:
         return {
             'CMAKE_BUILD_TYPE': 'Release',
             'CMAKE_INSTALL_PREFIX': prefix,
+            'CMAKE_C_COMPILER': self.cc,
+            'CMAKE_CXX_COMPILER': self.cxx,
             'LLVM_TARGETS_TO_BUILD': 'AArch64;ARM;BPF;RISCV;WebAssembly;X86',
             'LLVM_VERSION_PATCH': patch_level,
             'LLVM_VERSION_SUFFIX': '',
@@ -660,19 +668,29 @@ class Host:
         llvm_out = OUT_DIR / 'llvm'
         cfg = self.llvm_cmake_cfg(llvm_out) | {'LLVM_LINK_LLVM_DYLIB': 'ON'}
         self.cmake_install(SRC_DIR / 'llvm-project/llvm', BUILD_DIR / 'llvm', cfg)
-        if self.runtimes_dir is not None:
-            copy_tree(self.runtimes_dir / 'clang-res/lib', next((llvm_out / 'lib/clang').glob('*')) / 'lib')
+        copy_tree(self.clang_res / 'lib', next((llvm_out / 'lib/clang').glob('*')) / 'lib')
 
     def build_ndk(self):
+        self.build_runtimes()
         self.build_llvm()
         self.build_tools()
 
     def rust_bootstrap_cfg(self, env: dict[str, str]) -> dict[str, Any]:
+        llvm_bin = OUT_DIR / 'llvm/bin'
+        env['LZMA_API_STATIC'] = '1'
+        env['AR'] = (llvm_bin / f'llvm-ar{self.exe_suffix}').as_posix()
+        env['RANLIB'] = (llvm_bin / f'llvm-ranlib{self.exe_suffix}').as_posix()
+        env['NM'] = (llvm_bin / f'llvm-nm{self.exe_suffix}').as_posix()
+
         cfg = tomllib.loads((ROOT / 'bootstrap.toml').read_text())
         cfg.setdefault('build', {})['build-dir'] = (BUILD_DIR / 'rust').as_posix()
         cfg.setdefault('install', {})['prefix'] = (OUT_DIR / 'rust').as_posix()
         cfg.setdefault('target', {})[self.triple] = {
-            'llvm-config': (OUT_DIR / f'llvm/bin/llvm-config{self.exe_suffix}').as_posix(),
+            'llvm-config': (llvm_bin / f'llvm-config{self.exe_suffix}').as_posix(),
+            'cc': self.cc,
+            'cxx': self.cxx,
+            'linker': self.cc,
+            'ar': (llvm_bin / f'llvm-ar{self.exe_suffix}').as_posix(),
         }
         return cfg
 
@@ -755,6 +773,9 @@ class Host:
             rm_rf(old)
 
         self.wire_ndk_toolchains(rust_dir, llvm_dir)
+        host_builtins = next((OUT_DIR / 'llvm/lib/clang').glob(f'*/lib/{self.os_name}'))
+        clang_lib_dir = next((llvm_dir / 'lib/clang').glob('*/lib'))
+        copy_tree(host_builtins, clang_lib_dir / self.os_name)
         overlay_dir(OUT_DIR / 'tools/bin', prebuilt_bin, ignore_suffix='.dll')
 
         # Verify every upstream host binary was replaced and no symlinks are broken
@@ -823,10 +844,6 @@ class LinuxHost(Host):
         self.host_cc = f'clang{suffix}'
         self.host_cxx = f'clang++{suffix}'
         self.sysroot = OUT_DIR / 'musl-sysroot'
-        self.clang_res = self.sysroot / 'clang-res'
-        self.shim_dir = BUILD_DIR / 'shims'
-        self.cc = str(self.shim_dir / 'clang')
-        self.cxx = str(self.shim_dir / 'clang++')
         self.stage0_dir: Path | None = None
 
     @property
@@ -919,10 +936,7 @@ class LinuxHost(Host):
         super().cmake_install(src, build_dir, cfg, env=env)
 
     def tools_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
-        cfg = super().tools_cmake_cfg(prefix)
-        return cfg | {
-            'CMAKE_C_COMPILER': self.cc,
-            'CMAKE_CXX_COMPILER': self.cxx,
+        return super().tools_cmake_cfg(prefix) | {
             'CMAKE_INSTALL_RPATH': self.TOOLS_RPATH,
             'CMAKE_BUILD_WITH_INSTALL_RPATH': 'ON',
             'CMAKE_EXE_LINKER_FLAGS': '-fuse-ld=lld -static-libstdc++',
@@ -931,8 +945,6 @@ class LinuxHost(Host):
 
     def llvm_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
         return super().llvm_cmake_cfg(prefix) | {
-            'CMAKE_C_COMPILER': self.cc,
-            'CMAKE_CXX_COMPILER': self.cxx,
             'LLVM_USE_LINKER': 'lld',
             'LLVM_STATIC_LINK_CXX_STDLIB': 'ON',
             'LLVM_ENABLE_LIBCXX': 'ON',
@@ -940,7 +952,6 @@ class LinuxHost(Host):
         }
 
     def build_llvm(self):
-        self.build_runtimes()
         # Pre-stage musl runtime libs into build/llvm/lib so just-built tblgen tools run via relinterp
         llvm_build_lib = BUILD_DIR / 'llvm/lib'
         llvm_build_lib.mkdir(parents=True, exist_ok=True)
@@ -1007,7 +1018,6 @@ class LinuxHost(Host):
 
     def rust_bootstrap_cfg(self, env: dict[str, str]) -> dict[str, Any]:
         env['LD_LIBRARY_PATH'] = f"{OUT_DIR / 'llvm/lib'}:{self.sysroot / 'lib'}"
-        env['LZMA_API_STATIC'] = '1'
         env['PKG_CONFIG'] = 'false'
         cfg = super().rust_bootstrap_cfg(env)
         assert self.stage0_dir is not None
@@ -1022,9 +1032,6 @@ class LinuxHost(Host):
             'musl-root': self.sysroot.as_posix(),
             'llvm-libunwind': 'in-tree',
             'allocator': 'jemalloc',
-            'cc': self.cc,
-            'cxx': self.cxx,
-            'linker': self.cc,
         }
         return cfg
 
@@ -1044,10 +1051,6 @@ class LinuxHost(Host):
         symlink_rel(rust_dir / 'lib/libc_musl.so', self_contained / 'libc_musl.so')
         for obj in ('libc.so', 'libc_musl_linker_object.o', 'relinterp.script'):
             copy_file(self.sysroot / 'lib' / obj, self_contained / obj)
-
-        linux_builtins = next((OUT_DIR / 'llvm/lib/clang').glob('*/lib/linux'))
-        clang_lib_dir = next((llvm_dir / 'lib/clang').glob('*/lib'))
-        copy_tree(linux_builtins, clang_lib_dir / 'linux')
 
     def verify_isolation(self):
         readobj = OUT_DIR / 'llvm/bin/llvm-readobj'
@@ -1119,20 +1122,28 @@ class DarwinHost(Host):
     os_name = 'darwin'
     ndk_dirname = 'darwin-x86_64'
     dyn_ext = 'dylib'
+    build_cxx_runtimes = False
     brew_prefix: str = ''
     xcode_bin: Path
 
     def __init__(self, arch: str):
         super().__init__(arch)
         self.triple = f'{arch}-apple-darwin'
+        self.darwin_arch = 'arm64' if arch == 'aarch64' else arch
+
+    @property
+    def runtimes_dir(self) -> Path:
+        return OUT_DIR / 'darwin-runtimes'
 
     def setup_env(self):
-        os.environ['CMAKE_APPLE_SILICON_PROCESSOR'] = 'arm64' if self.arch == 'aarch64' else self.arch
+        os.environ['CMAKE_APPLE_SILICON_PROCESSOR'] = self.darwin_arch
         os.environ['MACOSX_DEPLOYMENT_TARGET'] = '11.0'
         os.environ['SDKROOT'] = subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()
 
         self.brew_prefix = subprocess.check_output(['brew', '--prefix'], text=True).strip()
         self.xcode_bin = Path(subprocess.check_output(['xcrun', '--find', 'clang'], text=True).strip()).parent
+        self.host_cc = str(self.xcode_bin / 'clang')
+        self.host_cxx = str(self.xcode_bin / 'clang++')
         gpatch_bin = f'{self.brew_prefix}/opt/gpatch/libexec/gnubin'
 
         path_parts = os.environ['PATH'].split(os.pathsep)
@@ -1164,13 +1175,28 @@ class DarwinHost(Host):
     def strip_cmd(self) -> list[str | Path]:
         return ['strip', '-x']
 
-    def tools_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
-        return super().tools_cmake_cfg(prefix) | {
-            'CMAKE_C_COMPILER': 'clang',
-            'CMAKE_CXX_COMPILER': 'clang++',
-            'CMAKE_C_COMPILER_TARGET': self.triple,
-            'CMAKE_CXX_COMPILER_TARGET': self.triple,
+    def builtins_cmake_cfg(self) -> dict[str, str | Path]:
+        return {
+            'COMPILER_RT_ENABLE_IOS': 'OFF',
+            'COMPILER_RT_ENABLE_WATCHOS': 'OFF',
+            'COMPILER_RT_ENABLE_TVOS': 'OFF',
+            'COMPILER_RT_ENABLE_XROS': 'OFF',
+            'DARWIN_osx_BUILTIN_ARCHS': self.darwin_arch,
+            'DARWIN_osx_SKIP_CC_KEXT': 'ON',
         }
+
+    def ensure_shims(self, *, self_llvm: bool):
+        rm_rf(self.shim_dir)
+        self.shim_dir.mkdir(parents=True, exist_ok=True)
+        target = shlex.quote(self.triple)
+        specs = (
+            ('clang', str(OUT_DIR / 'llvm/bin/clang') if self_llvm else self.host_cc),
+            ('clang++', str(OUT_DIR / 'llvm/bin/clang++') if self_llvm else self.host_cxx),
+        )
+        for name, real_path in specs:
+            shim = self.shim_dir / name
+            shim.write_text(f'#!/bin/sh\nexec {shlex.quote(real_path)} --target={target} "$@"\n')
+            shim.chmod(0o755)
 
     def llvm_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
         return super().llvm_cmake_cfg(prefix) | {
@@ -1178,29 +1204,9 @@ class DarwinHost(Host):
         }
 
     def rust_bootstrap_cfg(self, env: dict[str, str]) -> dict[str, Any]:
-        # Wrap Xcode clang/clang++ to force --target and retry sporadic Apple ld segfaults (rust-lang/rust#158787).
-        shim_dir = BUILD_DIR / 'cc-shims'
-        rm_rf(shim_dir)
-        shim_dir.mkdir(parents=True, exist_ok=True)
-        template = (WRAPPERS_DIR / 'darwin-clang.sh.in').read_text()
-        target = shlex.quote(self.triple)
-        for tool in ('clang', 'clang++'):
-            shim = shim_dir / tool
-            real = shlex.quote(str(self.xcode_bin / tool))
-            shim.write_text(template.replace('@REAL@', real).replace('@TARGET@', target))
-            shim.chmod(0o755)
-
-        env['PATH'] = f"{shim_dir}{os.pathsep}{env['PATH']}"
-        env['LZMA_API_STATIC'] = '1'
         env['DYLD_FALLBACK_LIBRARY_PATH'] = str(OUT_DIR / 'llvm/lib')
-        # Prevent bootstrap and cc-rs from compiling C/C++ deps with -flto=thin using Xcode
-        # Clang, whose bitcode version may differ from ONDK's LLVM.
-        triple_u = self.triple.replace('-', '_')
-        for var in ('CFLAGS', 'CXXFLAGS', f'CFLAGS_{triple_u}', f'CXXFLAGS_{triple_u}'):
-            env[var] = f'{env[var]} -fno-lto' if env.get(var) else '-fno-lto'
-
         cfg = super().rust_bootstrap_cfg(env)
-        cfg['target'][self.triple] |= {'allocator': 'jemalloc', 'cc': 'clang', 'cxx': 'clang++', 'linker': 'clang'}
+        cfg['target'][self.triple] |= {'allocator': 'jemalloc'}
         return cfg
 
 
@@ -1227,10 +1233,6 @@ class WindowsHost(Host):
         self.host_cc = 'clang'
         self.host_cxx = 'clang++'
         self.mingw_prefix = Path(os.environ.get('MINGW_PREFIX') or sys.prefix)
-        self.clang_res = self.runtimes_dir / 'clang-res'
-        self.shim_dir = BUILD_DIR / 'shims'
-        self.cc = (self.shim_dir / 'clang.exe').as_posix()
-        self.cxx = (self.shim_dir / 'clang++.exe').as_posix()
 
     @property
     def runtimes_dir(self) -> Path:
@@ -1305,8 +1307,6 @@ class WindowsHost(Host):
 
     def tools_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
         return super().tools_cmake_cfg(prefix) | {
-            'CMAKE_C_COMPILER': self.cc,
-            'CMAKE_CXX_COMPILER': self.cxx,
             'CMAKE_EXE_LINKER_FLAGS': '-static',
             'CMAKE_SHARED_LINKER_FLAGS': '-static',
         }
@@ -1322,8 +1322,6 @@ class WindowsHost(Host):
 
     def llvm_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:
         return super().llvm_cmake_cfg(prefix) | {
-            'CMAKE_C_COMPILER': self.cc,
-            'CMAKE_CXX_COMPILER': self.cxx,
             'LLVM_USE_LINKER': 'lld',
             'LLVM_ENABLE_LIBCXX': 'ON',
             'LLVM_ENABLE_PLUGINS': 'OFF',
@@ -1337,7 +1335,6 @@ class WindowsHost(Host):
         }
 
     def build_llvm(self):
-        self.build_runtimes()
         super().build_llvm()
         for dll in ('libc++.dll', 'libunwind.dll'):
             copy_file(self.runtimes_dir / 'bin' / dll, OUT_DIR / 'llvm/bin' / dll)
@@ -1353,7 +1350,6 @@ class WindowsHost(Host):
         cfg = super().rust_bootstrap_cfg(env)
         cfg['llvm'] |= {'use-libcxx': True}
         cfg['rust'] |= {'bootstrap-override-lld': 'external'}
-        cfg['target'][self.triple] |= {'cc': self.cc, 'cxx': self.cxx, 'linker': self.cc}
         return cfg
 
     def bundle_mingw_dlls(self, entry_exe: Path, dest_dir: Path):
@@ -1434,10 +1430,6 @@ class WindowsHost(Host):
         for lib in self.MINGW_SELF_CONTAINED_LIBS:
             rt_lib = self.runtimes_dir / 'lib' / lib
             copy_file(rt_lib if rt_lib.is_file() else mingw_lib / lib, self_contained / lib)
-
-        win_builtins = next((OUT_DIR / 'llvm/lib/clang').glob('*/lib/windows'))
-        clang_lib_dir = next((llvm_dir / 'lib/clang').glob('*/lib'))
-        copy_tree(win_builtins, clang_lib_dir / 'windows')
 
 
 def create_host() -> Host:
