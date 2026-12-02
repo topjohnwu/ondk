@@ -802,6 +802,50 @@ class Host:
 
         # Strip all host binaries shipped in the final ONDK tree
         self.strip_binaries()
+        self.verify_package()
+
+    def verify_package(self):
+        pass
+
+    def verify_isolated_tools(
+        self,
+        run_isolated: Callable[..., None],
+        ondk_root: Path,
+        map_tmp: Callable[[Path], Path] = lambda p: p,
+    ):
+        llvm_bin = ondk_root / f'toolchains/llvm/prebuilt/{self.ndk_dirname}/bin'
+        prebuilt_bin = ondk_root / f'prebuilt/{self.ndk_dirname}/bin'
+        rust_bin = ondk_root / 'toolchains/rust/bin'
+
+        for cmd in (
+            [llvm_bin / 'clang', '--version'],
+            [llvm_bin / 'ld.lld', '--version'],
+            [prebuilt_bin / 'make', '--version'],
+            [rust_bin / 'rustc', '-vV'],
+            [rust_bin / 'cargo', '--version'],
+            [rust_bin / 'clippy-driver', '--version'],
+            [rust_bin / 'rustfmt', '--version'],
+            [rust_bin / 'rust-analyzer', '--version'],
+        ):
+            run_isolated(cmd)
+        run_isolated(
+            [ondk_root / 'toolchains/rust/libexec/rust-analyzer-proc-macro-srv', '--version'],
+            extra_env={'RUST_ANALYZER_INTERNALS_DO_NOT_USE': '1'},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            test_tmp = map_tmp(tmp_dir)
+            (tmp_dir / 'pm.rs').write_text(
+                'extern crate proc_macro;\n'
+                '#[proc_macro]\n'
+                'pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }\n'
+            )
+            (tmp_dir / 'main.rs').write_text('fn main() { assert_eq!(pm::id!(42), 42); }\n')
+            pm_lib = test_tmp / f'{"" if self.os_name == "windows" else "lib"}pm.{self.dyn_ext}'
+            run_isolated([rust_bin / 'rustc', '--crate-type', 'proc-macro', test_tmp / 'pm.rs', '--out-dir', test_tmp], tmp_dir=tmp_dir)
+            run_isolated([rust_bin / 'rustc', '--extern', f'pm={pm_lib}', test_tmp / 'main.rs', '--out-dir', test_tmp], tmp_dir=tmp_dir)
+            run_isolated([test_tmp / 'main'], tmp_dir=tmp_dir)
 
     def dist(self):
         if not ONDK_DIR.is_dir():
@@ -1052,7 +1096,7 @@ class LinuxHost(Host):
         for obj in ('libc.so', 'libc_musl_linker_object.o', 'relinterp.script'):
             copy_file(self.sysroot / 'lib' / obj, self_contained / obj)
 
-    def verify_isolation(self):
+    def verify_package(self):
         readobj = OUT_DIR / 'llvm/bin/llvm-readobj'
         errors: list[str] = []
         for p in self.iter_host_binaries():
@@ -1079,43 +1123,17 @@ class LinuxHost(Host):
 
         if not shutil.which('bwrap'):
             sys.exit('Error: bwrap (bubblewrap) not found on PATH')
-        llvm_bin = f'/ondk/toolchains/llvm/prebuilt/{self.ndk_dirname}/bin'
-        rust_bin = '/ondk/toolchains/rust/bin'
         base_bwrap: list[str | Path] = [
             'bwrap', '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev',
             '--ro-bind', ONDK_DIR, '/ondk', '--clearenv', '--setenv', 'HOME', '/tmp',
         ]
-        checks: list[list[str]] = [
-            [f'{llvm_bin}/clang', '--version'],
-            [f'{llvm_bin}/ld.lld', '--version'],
-            [f'/ondk/prebuilt/{self.ndk_dirname}/bin/make', '--version'],
-            [f'{rust_bin}/rustc', '-vV'],
-            [f'{rust_bin}/cargo', '--version'],
-            [f'{rust_bin}/clippy-driver', '--version'],
-            [f'{rust_bin}/rustfmt', '--version'],
-            [f'{rust_bin}/rust-analyzer', '--version'],
-            ['--setenv', 'RUST_ANALYZER_INTERNALS_DO_NOT_USE', '1',
-             '/ondk/toolchains/rust/libexec/rust-analyzer-proc-macro-srv', '--version'],
-        ]
-        for cmd in checks:
-            run([*base_bwrap, '--tmpfs', '/tmp', *cmd])
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            (tmp_dir / 'pm.rs').write_text(
-                'extern crate proc_macro;\n'
-                '#[proc_macro]\n'
-                'pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }\n'
-            )
-            (tmp_dir / 'main.rs').write_text('fn main() { assert_eq!(pm::id!(42), 42); }\n')
-            run_tmp: list[str | Path] = [*base_bwrap, '--bind', tmp_dir, '/tmp']
-            run([*run_tmp, f'{rust_bin}/rustc', '--crate-type', 'proc-macro', '/tmp/pm.rs', '-o', '/tmp/libpm.so'])
-            run([*run_tmp, f'{rust_bin}/rustc', '--extern', 'pm=/tmp/libpm.so', '/tmp/main.rs', '-o', '/tmp/main'])
-            run([*run_tmp, '/tmp/main'])
+        def run_bwrap(cmd: list[str | Path], *, tmp_dir: Path | None = None, extra_env: dict[str, str] | None = None):
+            mounts: list[str | Path] = ['--bind', tmp_dir, '/tmp'] if tmp_dir else ['--tmpfs', '/tmp']
+            env_args = [arg for k, v in (extra_env or {}).items() for arg in ('--setenv', k, v)]
+            run([*base_bwrap, *mounts, *env_args, *cmd])
 
-    def package(self):
-        super().package()
-        self.verify_isolation()
+        self.verify_isolated_tools(run_bwrap, Path('/ondk'), lambda _: Path('/tmp'))
 
 
 class DarwinHost(Host):
@@ -1213,6 +1231,7 @@ class DarwinHost(Host):
 class WindowsHost(Host):
     os_name = 'windows'
     ndk_dirname = 'windows-x86_64'
+    dyn_ext = 'dll'
     exe_suffix = '.exe'
 
     MINGW_SELF_CONTAINED_LIBS = (
@@ -1251,8 +1270,8 @@ class WindowsHost(Host):
             if len(hdr) < 64 or hdr[:2] != b'MZ':
                 return False
             f.seek(int.from_bytes(hdr[0x3c:0x40], 'little'))
-            pe = f.read(6)
-        return len(pe) == 6 and pe[:4] == b'PE\x00\x00' and int.from_bytes(pe[4:6], 'little') == 0x20b
+            pe = f.read(26)
+        return len(pe) == 26 and pe[:4] == b'PE\x00\x00' and int.from_bytes(pe[24:26], 'little') in (0x10b, 0x20b)
 
     def extra_ndk_repos(self) -> list[tuple[str, str]]:
         return [('platform/ndk', 'mirror-goog-main-ndk')]
@@ -1352,34 +1371,6 @@ class WindowsHost(Host):
         cfg['rust'] |= {'bootstrap-override-lld': 'external'}
         return cfg
 
-    def bundle_mingw_dlls(self, entry_exe: Path, dest_dir: Path):
-        """Statically walk PE import tables via llvm-objdump and copy MinGW runtime DLLs."""
-        objdump = OUT_DIR / 'llvm/bin/llvm-objdump.exe'
-        mingw_dlls = {p.name.lower(): p for p in (self.mingw_prefix / 'bin').glob('*.dll')}
-        local_map = {p.name.lower(): p for p in dest_dir.glob('*.dll')}
-        visited: set[Path] = set()
-        queue = deque([entry_exe])
-
-        while queue:
-            binary = queue.popleft().resolve()
-            if binary in visited or not binary.is_file():
-                continue
-            visited.add(binary)
-
-            out = subprocess.check_output([str(objdump), '--private-headers', str(binary)], text=True)
-            for match in re.finditer(r'^\s*DLL(?: Name)?:\s*(\S+)', out, re.MULTILINE):
-                dll_lower = match.group(1).lower()
-                # Check dest_dir's own DLLs first so MSYS2 host LLVM/Clang DLLs
-                # (e.g. libclang-cpp.dll in MINGW_PREFIX/bin) never shadow our built DLLs.
-                if dll_lower in local_map:
-                    queue.append(local_map[dll_lower])
-                elif dll_lower in mingw_dlls:
-                    src_dll = mingw_dlls[dll_lower]
-                    dst_dll = dest_dir / src_dll.name
-                    copy_file(src_dll, dst_dll)
-                    local_map[dll_lower] = dst_dll
-                    queue.append(src_dll)
-
     def wire_ndk_toolchains(self, rust_dir: Path, llvm_dir: Path):
         llvm_bin = llvm_dir / 'bin'
         rust_bin = rust_dir / 'bin'
@@ -1402,23 +1393,13 @@ class WindowsHost(Host):
         symlink_rel(llvm_bin / 'clang.exe', mingw_clang)
         symlink_rel(llvm_bin / 'llvm-ar.exe', rust_bin / 'dlltool.exe')
 
-        # 2. Bundle MinGW runtime DLLs and deduplicate shared DLLs via symlinks
-        self.bundle_mingw_dlls(llvm_bin / 'clang.exe', llvm_bin)
+        # 2. Share self-built LLVM and C++/unwind runtime DLLs via symlinks
         for pat in ('libLLVM*.dll', 'libc++.dll', 'libunwind.dll'):
             for dll in llvm_bin.glob(pat):
                 for d in (rust_bin, rustlib_bin, self_contained_bin):
                     symlink_rel(dll, d / dll.name)
         for dll in llvm_bin.glob('libclang-cpp.dll'):
             symlink_rel(dll, self_contained_bin / dll.name)
-
-        self.bundle_mingw_dlls(rust_bin / 'rustc.exe', rust_bin)
-        self.bundle_mingw_dlls(rustlib_bin / 'rust-lld.exe', rustlib_bin)
-        self.bundle_mingw_dlls(mingw_clang, self_contained_bin)
-        for d in (rust_bin, rustlib_bin, self_contained_bin):
-            for dll in d.glob('*.dll'):
-                shared = llvm_bin / dll.name
-                if not dll.is_symlink() and shared.is_file():
-                    symlink_rel(shared, dll)
 
         # 3. Stage Rust std DLLs, MinGW self-contained static libs, and compiler-rt builtins
         rustlib_dir = rust_dir / f'lib/rustlib/{self.triple}/lib'
@@ -1430,6 +1411,50 @@ class WindowsHost(Host):
         for lib in self.MINGW_SELF_CONTAINED_LIBS:
             rt_lib = self.runtimes_dir / 'lib' / lib
             copy_file(rt_lib if rt_lib.is_file() else mingw_lib / lib, self_contained / lib)
+
+    def verify_package(self):
+        objdump = OUT_DIR / 'llvm/bin/llvm-objdump.exe'
+        sys_root = Path(os.environ.get('SystemRoot', r'C:\Windows'))
+        sys32 = sys_root / 'System32'
+        sys_dlls = {p.name.lower() for p in sys32.glob('*.dll')}
+        llvm_dlls = {p.name.lower() for p in (OUT_DIR / 'llvm/bin').glob('*.dll')}
+        rust_bin = ONDK_DIR / 'toolchains/rust/bin'
+        rust_bin_dlls = {p.name.lower() for p in rust_bin.glob('*.dll')}
+
+        errors: list[str] = []
+        for p in self.iter_host_binaries():
+            rel = p.relative_to(ONDK_DIR).as_posix()
+            if p.suffix.lower() == '.dll':
+                name = p.name.lower()
+                if name not in llvm_dlls and not re.match(r'^(rustc_driver|std)-[0-9a-f]+\.dll$', name):
+                    errors.append(f'{rel}: unexpected shipped DLL')
+            out = subprocess.check_output([str(objdump), '--private-headers', str(p)], text=True)
+            local = {q.name.lower() for q in p.parent.glob('*.dll')}
+            if rel.startswith('toolchains/rust/libexec/'):
+                local |= rust_bin_dlls
+            for match in re.finditer(r'^\s*DLL(?: Name)?:\s*(\S+)', out, re.MULTILINE):
+                dll = match.group(1)
+                dl = dll.lower()
+                if dl.startswith(('api-ms-win-', 'ext-ms-win-')):
+                    continue
+                if dl not in local and dl not in sys_dlls:
+                    errors.append(f'{rel}: unresolved DLL dependency {dll}')
+        if errors:
+            sys.exit('Error: Windows PE isolation audit failed:\n  ' + '\n  '.join(errors))
+
+        clean_env = {
+            k: os.environ[k] for k in ('SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE')
+            if k in os.environ
+        } | {'PATH': f'{sys32}{os.pathsep}{sys_root}'}
+
+        def run_clean(cmd: list[str | Path], *, tmp_dir: Path | None = None, extra_env: dict[str, str] | None = None):
+            exe = Path(f'{cmd[0]}.exe')
+            env = clean_env | (extra_env or {})
+            if exe.parent.name == 'libexec':
+                env['PATH'] = f"{rust_bin}{os.pathsep}{env['PATH']}"
+            run([exe, *cmd[1:]], cwd=tmp_dir or ROOT, env=env)
+
+        self.verify_isolated_tools(run_clean, ONDK_DIR)
 
 
 def create_host() -> Host:
