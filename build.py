@@ -1213,7 +1213,8 @@ class DarwinHost(Host):
         )
         for name, real_path in specs:
             shim = self.shim_dir / name
-            shim.write_text(f'#!/bin/sh\nexec {shlex.quote(real_path)} --target={target} "$@"\n')
+            # Unset DYLD_LIBRARY_PATH so Rust bootstrap's stage0/lib doesn't shadow out/llvm/lib/libLLVM.dylib on non-SIP runners.
+            shim.write_text(f'#!/bin/sh\nunset DYLD_LIBRARY_PATH\nexec {shlex.quote(real_path)} --target={target} "$@"\n')
             shim.chmod(0o755)
 
     def llvm_cmake_cfg(self, prefix: Path) -> dict[str, str | Path]:

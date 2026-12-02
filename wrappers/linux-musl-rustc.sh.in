@@ -1,13 +1,15 @@
 #!/bin/sh
 # Handle two host/build mismatches when using glibc stage0 with --build <musl>:
-# 1. x.py's bootstrap build (RUSTC_STAGE unset) injects `-C linker=<musl-shim>` -> use host_cc.
+# 1. x.py's bootstrap build (RUSTC_STAGE unset) and stage0 host build scripts /
+#    proc-macros (RUSTC_STAGE=0) need the glibc host_cc linker (which finds its
+#    own ld.lld when bootstrap-override-lld = "external" passes -fuse-ld=lld).
 # 2. stage>=1 Mode::Std build scripts (RUSTC_STAGE != 0) omit --target -> target musl.
 case " $* " in
     *" --target "*|*" --target="*|*" -vV "*|*" --version "*|*" -V "*|*" --print "*|*" --print="*) ;;
     *)
-        if [ -z "${RUSTC_STAGE:-}" ]; then
+        if [ -z "${RUSTC_STAGE:-}" ] || [ "${RUSTC_STAGE}" = "0" ]; then
             set -- "$@" -C linker=@HOST_CC@
-        elif [ "${RUSTC_STAGE}" != "0" ]; then
+        else
             set -- --target "${CFG_COMPILER_BUILD_TRIPLE}" "$@"
         fi
         ;;
