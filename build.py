@@ -1344,7 +1344,7 @@ class WindowsHost(Host):
         rm_rf(dlls_dir)
         dlls_dir.mkdir(parents=True)
         for dll in (OUT_DIR / 'llvm/bin').glob('*.dll'):
-            symlink_rel(dll, dlls_dir / dll.name)
+            copy_file(dll, dlls_dir / dll.name)
         env['PATH'] = f"{dlls_dir}{os.pathsep}{env['PATH']}"
 
         cfg = super().rust_bootstrap_cfg(env)
