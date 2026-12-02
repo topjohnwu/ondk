@@ -27,7 +27,7 @@ from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
 
-RUST_VERSION = '1.100.0'
+RUST_VERSION = '1.100.1'
 ZLIB_VERSION = '2.3.3'
 NDK_VERSION = 'r31-beta1'
 OUTPUT_VERSION = 'r31.0'
