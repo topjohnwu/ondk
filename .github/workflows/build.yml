@@ -41,6 +41,7 @@ jobs:
           LLVM_VER=${LINUX_HOST_LLVM_SUFFIX#-}
           curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s -- "$LLVM_VER"
           sudo apt-get -y install cmake ninja-build bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           ./build.py
 
       - name: Upload build artifact
