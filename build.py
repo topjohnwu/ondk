@@ -30,7 +30,7 @@ import zipfile
 RUST_VERSION = '1.101.0'
 ZLIB_VERSION = '2.3.3'
 NDK_VERSION = 'r31-beta1'
-OUTPUT_VERSION = 'r31.0'
+OUTPUT_VERSION = 'r31.1'
 
 AOSP_URL = 'https://android.googlesource.com'
 NDK_URL = 'https://dl.google.com/android/repository'
