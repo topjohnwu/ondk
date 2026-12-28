@@ -11,10 +11,10 @@ index 450b98f20..f86e49aec 100644
              println!("cargo:rustc-link-search=native={}", path.parent().unwrap().display());
              if target.contains("windows") {
 diff --git a/src/bootstrap/src/core/build_steps/compile.rs b/src/bootstrap/src/core/build_steps/compile.rs
-index b1157ef38..36c1147d0 100644
+index 3021f52d1..2d854d6e8 100644
 --- a/src/bootstrap/src/core/build_steps/compile.rs
 +++ b/src/bootstrap/src/core/build_steps/compile.rs
-@@ -1480,8 +1480,11 @@ fn rustc_llvm_env(builder: &Builder<'_>, cargo: &mut Cargo, target: TargetSelect
+@@ -1490,8 +1490,11 @@ fn rustc_llvm_env(builder: &Builder<'_>, cargo: &mut Cargo, target: TargetSelect
          && !target.contains("apple")
          && !target.contains("solaris")
      {

@@ -1,5 +1,18 @@
+diff --git a/compiler/rustc_codegen_llvm/src/abi.rs b/compiler/rustc_codegen_llvm/src/abi.rs
+index 6a80d1436..0d977437d 100644
+--- a/compiler/rustc_codegen_llvm/src/abi.rs
++++ b/compiler/rustc_codegen_llvm/src/abi.rs
+@@ -84,7 +84,7 @@ fn apply_attrs_to_callsite(
+         // implied nofree, so only emit dereferenceable on older versions of LLVM if nofree
+         // is also set.
+         let llvm_version = crate::llvm_util::get_version();
+-        if deref != 0 && (llvm_version >= (23, 0, 0) || regular.contains(ArgAttribute::NoFree)) {
++        if deref != 0 && (llvm_version >= (23, 0, 0) && false || regular.contains(ArgAttribute::NoFree)) {
+             if regular.contains(ArgAttribute::NonNull) {
+                 attrs.push(llvm::CreateDereferenceableAttr(cx.llcx, deref));
+             } else {
 diff --git a/compiler/rustc_codegen_llvm/src/intrinsic.rs b/compiler/rustc_codegen_llvm/src/intrinsic.rs
-index 454347a5e..66ee2f9ab 100644
+index 594f4cbcf..a77d6365d 100644
 --- a/compiler/rustc_codegen_llvm/src/intrinsic.rs
 +++ b/compiler/rustc_codegen_llvm/src/intrinsic.rs
 @@ -57,7 +57,7 @@ fn call_simple_intrinsic<'ll, 'tcx>(
@@ -10,7 +23,7 @@ index 454347a5e..66ee2f9ab 100644
 +    let fixed_minmax = llvm_version >= (23, 0, 0) && false;
  
      let (base_name, type_params): (&'static str, &[&'ll Type]) = match name {
-         sym::sqrtf16 => ("llvm.sqrt", &[bx.type_f16()]),
+         sym::minimumf16 => ("llvm.minimum", &[bx.type_f16()]),
 diff --git a/compiler/rustc_llvm/llvm-wrapper/LLVMWrapper.h b/compiler/rustc_llvm/llvm-wrapper/LLVMWrapper.h
 index ba8d00648..8e15e4058 100644
 --- a/compiler/rustc_llvm/llvm-wrapper/LLVMWrapper.h
@@ -27,10 +40,10 @@ index ba8d00648..8e15e4058 100644
  #define LLVM_VERSION_LT(major, minor) (!LLVM_VERSION_GE((major), (minor)))
  
 diff --git a/compiler/rustc_llvm/llvm-wrapper/RustWrapper.cpp b/compiler/rustc_llvm/llvm-wrapper/RustWrapper.cpp
-index bc8fa60b6..9280f626c 100644
+index b1d3b2131..50e396598 100644
 --- a/compiler/rustc_llvm/llvm-wrapper/RustWrapper.cpp
 +++ b/compiler/rustc_llvm/llvm-wrapper/RustWrapper.cpp
-@@ -451,7 +451,7 @@ LLVMRustCreateAttrNoValue(LLVMContextRef C, LLVMRustAttributeKind RustAttr) {
+@@ -441,7 +441,7 @@ LLVMRustCreateAttrNoValue(LLVMContextRef C, LLVMRustAttributeKind RustAttr) {
          *unwrap(C), CaptureInfo(CaptureComponents::Address |
                                  CaptureComponents::ReadProvenance)));
    }
